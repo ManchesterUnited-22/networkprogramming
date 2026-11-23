@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+data/
+certs/
+agent/agent_data/
+*.db
