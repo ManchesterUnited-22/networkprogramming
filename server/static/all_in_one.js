@@ -214,7 +214,7 @@ function aioSystem(host) {
   }
 
   async function refresh() {
-    if (!wrapper.isConnected || !state.token) return;
+    if (!wrapper.isConnected || !state.user) return;
     try {
       const s = await api("/api/aio/status");
       const labels = {pending: "chờ duyệt", online: "có số liệu gần đây", offline: "offline"};
@@ -254,7 +254,7 @@ function aioSystem(host) {
   const login = root.firstElementChild;
   try {
     const response = await fetch("/api/aio/setup", {cache: "no-store"});
-    if (!response.ok || root.firstElementChild !== login || state.token) return;
+    if (!response.ok || root.firstElementChild !== login || state.user) return;
     if ((await response.json()).required) {
       if (aioSetupKey) {
         aioCredentials();

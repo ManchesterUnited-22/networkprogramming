@@ -25,9 +25,14 @@ function el(tag, attrs = {}, ...children) {
 async function api(path, { method = "GET", body, stepup } = {}) {
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (state.token) headers["Authorization"] = "Bearer " + state.token;
   if (stepup) headers["X-Stepup"] = stepup;
-  const r = await fetch(path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  const r = await fetch(path, {
+    method,
+    headers,
+    credentials: "same-origin",
+    cache: "no-store",
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
   let data = null;
   try { data = await r.json(); } catch (_) { /* không phải JSON */ }
   if (!r.ok) {
@@ -109,7 +114,7 @@ async function getStepup() {
 
 // ------------------------------------------------------------------ đăng nhập
 function stepBar(n) {
-  return el("div", { class: "steps" }, [1, 2, 3].map((i) => el("span", { class: i <= n ? "on" : "" })));
+  return el("div", { class: "steps" }, [1, 2].map((i) => el("span", { class: i <= n ? "on" : "" })));
 }
 
 function renderLogin() {
@@ -126,7 +131,7 @@ function renderLogin() {
     el("label", {}, "Tên đăng nhập"), user, el("label", {}, "Mật khẩu"), pass, err,
     el("button", { style: "width:100%" }, "Tiếp tục"));
   root.replaceChildren(el("div", { class: "center" }, el("div", { class: "card login" },
-    el("h2", {}, "SecureMonitor"), el("p", { class: "muted" }, "Bước 1/3: mật khẩu"), stepBar(1), form)));
+    el("h2", {}, "SecureMonitor"), el("p", { class: "muted" }, "Bước 1/2: thông tin tài khoản"), stepBar(1), form)));
   user.focus();
 }
 
@@ -137,41 +142,69 @@ function renderTotp(challenge) {
     e.preventDefault(); err.textContent = "";
     try {
       const r = await api("/api/auth/totp", { method: "POST", body: { challenge, code: code.value } });
-      if (r.next === "face") renderFace(r.challenge); else startSession(r);
+      startSession(r);
     } catch (ex) { err.textContent = ex.message; }
   } }, el("label", {}, "Mã xác thực 6 số"), code, err, el("button", { style: "width:100%" }, "Xác nhận"));
   root.replaceChildren(el("div", { class: "center" }, el("div", { class: "card login" },
-    el("h2", {}, "SecureMonitor"), el("p", { class: "muted" }, "Bước 2/3: xác thực 2 lớp (TOTP)"), stepBar(2), form)));
+    el("h2", {}, "SecureMonitor"), el("p", { class: "muted" }, "Bước 2/2: xác thực bảo mật (TOTP)"), stepBar(2), form)));
   code.focus();
 }
 
-async function renderFace(challenge) {
-  root.replaceChildren(el("div", { class: "center" }, el("div", { class: "card login" },
-    el("h2", {}, "SecureMonitor"), el("p", { class: "muted" }, "Bước 3/3: sinh trắc học khuôn mặt"), stepBar(3))));
-  const img = await captureFace("Nhìn thẳng vào camera");
-  if (!img) return renderLogin();
-  try {
-    startSession(await api("/api/auth/face", { method: "POST", body: { challenge, image: img } }));
-  } catch (ex) {
-    alert(ex.message);
-    renderLogin();
-  }
-}
-
 function startSession(res) {
-  Object.assign(state, { token: res.token, user: res.username, role: res.role,
-    faceAvailable: res.face_available, faceEnrolled: res.face_enrolled, selected: null, view: "dash" });
+  Object.assign(state, {
+    token: true,
+    user: res.username,
+    role: res.role,
+    faceAvailable: res.face_available,
+    faceEnrolled: res.face_enrolled,
+    selected: null,
+    view: "dash",
+  });
   renderMain();
   connectWS();
   refreshAll();
 }
 
-async function logout(silent) {
-  try { if (!silent && state.token) await api("/api/auth/logout", { method: "POST" }); } catch (_) { /* bỏ qua */ }
+async function logout(silent = false) {
+  try {
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+  } catch (_) { /* bỏ qua */ }
   if (state.ws) { state.ws.close(); state.ws = null; }
   if (state.chart) { state.chart.destroy(); state.chart = null; }
-  Object.assign(state, { token: null, user: null, agents: [], alerts: [], selected: null });
+  Object.assign(state, {
+    token: null,
+    user: null,
+    role: null,
+    faceAvailable: false,
+    faceEnrolled: false,
+    agents: [],
+    alerts: [],
+    selected: null,
+    view: "dash",
+  });
   renderLogin();
+}
+
+async function restoreSession() {
+  try {
+    startSession(await api("/api/auth/me"));
+  } catch (_) {
+    try {
+      await fetch("/api/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+    } catch (_) { /* bỏ qua */ }
+    state.token = null;
+    state.user = null;
+    state.role = null;
+    renderLogin();
+  }
 }
 
 // ------------------------------------------------------------------ giao diện chính
@@ -181,7 +214,7 @@ function renderMain() {
     el("span", { class: "badge" }, state.user + " · " + state.role),
     state.role === "admin" && el("button", { class: "ghost", onclick: () => { state.view = state.view === "audit" ? "dash" : "audit"; renderBody(); } }, "Nhật ký"),
     state.faceAvailable && !state.faceEnrolled && el("button", { class: "ghost", onclick: enrollFace }, "Đăng ký khuôn mặt"),
-    el("button", { class: "ghost", onclick: () => logout(false) }, "Đăng xuất"));
+    el("button", { class: "ghost", onclick: logout }, "Đăng xuất"));
   root.replaceChildren(header, el("div", { id: "body" }));
   renderBody();
 }
@@ -219,24 +252,75 @@ function renderAgents() {
   const pendingBox = document.getElementById("pendingBox");
   const agentBox = document.getElementById("agentBox");
   if (!agentBox) return;
+
   const pending = state.agents.filter((a) => a.status === "pending");
   const approved = state.agents.filter((a) => a.status === "approved");
 
+  // Danh sách máy đang chờ duyệt
   pendingBox.style.display = pending.length ? "" : "none";
-  pendingBox.replaceChildren(el("h3", {}, "Chờ duyệt (" + pending.length + ")"), pending.map((a) =>
-    el("div", { class: "pending" }, el("div", { class: "grow" }, el("b", {}, a.name), el("div", { class: "muted" }, a.os || a.agent_id.slice(0, 8))),
-      state.role === "admin" && el("button", { onclick: () => approve(a) }, "Duyệt"),
-      state.role === "admin" && el("button", { class: "danger", onclick: () => remove(a) }, "Từ chối"))));
 
-  agentBox.replaceChildren(el("h3", {}, "Máy được giám sát (" + approved.length + ")"),
-    approved.length === 0 && el("p", { class: "muted" }, "Chưa có máy nào. Chạy agent và duyệt ở trên."),
-    approved.map((a) => {
-      const m = a.latest;
-      return el("button", { class: "agent" + (state.selected === a.agent_id ? " sel" : ""), onclick: () => select(a.agent_id) },
-        el("div", { class: "row" }, el("span", { class: "dot" + (a.online ? " on" : "") }), el("b", {}, a.name),
-          el("span", { class: "muted", style: "margin-left:auto" }, a.online ? "online" : "offline")),
-        m && el("div", { class: "bars" }, bar("CPU", m.cpu), bar("RAM", m.ram), bar("Đĩa", m.disk)));
-    }));
+  if (pendingBox) {
+    const pendingItems = pending.map((a) =>
+      el(
+        "div",
+        { class: "pending" },
+        el(
+          "div",
+          { class: "grow" },
+          el("b", {}, a.name),
+          el("div", { class: "muted" }, a.os || a.agent_id.slice(0, 8))
+        ),
+        state.role === "admin" &&
+          el("button", { onclick: () => approve(a) }, "Duyệt"),
+        state.role === "admin" &&
+          el("button", { class: "danger", onclick: () => remove(a) }, "Từ chối")
+      )
+    );
+
+    pendingBox.replaceChildren(
+      el("h3", {}, "Chờ duyệt (" + pending.length + ")"),
+      ...pendingItems
+    );
+  }
+
+  // Danh sách máy đã được duyệt
+  const approvedItems = approved.map((a) => {
+    const m = a.latest;
+
+    return el(
+      "button",
+      {
+        class: "agent" + (state.selected === a.agent_id ? " sel" : ""),
+        onclick: () => select(a.agent_id)
+      },
+      el(
+        "div",
+        { class: "row" },
+        el("span", { class: "dot" + (a.online ? " on" : "") }),
+        el("b", {}, a.name),
+        el(
+          "span",
+          { class: "muted", style: "margin-left:auto" },
+          a.online ? "online" : "offline"
+        )
+      ),
+      m &&
+        el(
+          "div",
+          { class: "bars" },
+          bar("CPU", m.cpu),
+          bar("RAM", m.ram),
+          bar("Đĩa", m.disk)
+        )
+    );
+  });
+
+  agentBox.replaceChildren(
+    el("h3", {}, "Máy được giám sát (" + approved.length + ")"),
+    ...(approved.length === 0
+      ? [el("p", { class: "muted" }, "Chưa có máy nào. Chạy agent và duyệt ở trên.")]
+      : approvedItems)
+  );
 }
 
 async function approve(a) {
@@ -322,12 +406,54 @@ function pushPoint(m) {
 function renderAlerts() {
   const box = document.getElementById("alertBox");
   if (!box) return;
+
   const nameOf = (id) => (state.agents.find((a) => a.agent_id === id) || {}).name || id.slice(0, 8);
-  box.replaceChildren(el("h3", {}, "Cảnh báo"),
-    state.alerts.length === 0 && el("p", { class: "muted" }, "Không có cảnh báo."),
-    state.alerts.length > 0 && el("table", {}, el("tr", {}, ["Thời gian", "Máy", "Nội dung", "Trạng thái"].map((h) => el("th", {}, h))),
-      state.alerts.slice(0, 30).map((a) => el("tr", {}, el("td", {}, fmtDateTime(a.created_at)), el("td", {}, nameOf(a.agent_id)),
-        el("td", {}, a.message), el("td", {}, el("span", { class: "tag " + (a.resolved ? "done" : "open") }, a.resolved ? "Đã hết" : "Đang xảy ra"))))));
+
+  const children = [
+    el("h3", {}, "Cảnh báo")
+  ];
+
+  if (state.alerts.length === 0) {
+    children.push(
+      el("p", { class: "muted" }, "Không có cảnh báo.")
+    );
+  } else {
+    children.push(
+      el(
+        "table",
+        {},
+        el(
+          "tr",
+          {},
+          ["Thời gian", "Máy", "Nội dung", "Trạng thái"].map(
+            (h) => el("th", {}, h)
+          )
+        ),
+        state.alerts.slice(0, 30).map((a) =>
+          el(
+            "tr",
+            {},
+            el("td", {}, fmtDateTime(a.created_at)),
+            el("td", {}, nameOf(a.agent_id)),
+            el("td", {}, a.message),
+            el(
+              "td",
+              {},
+              el(
+                "span",
+                {
+                  class: "tag " + (a.resolved ? "done" : "open")
+                },
+                a.resolved ? "Đã hết" : "Đang xảy ra"
+              )
+            )
+          )
+        )
+      )
+    );
+  }
+
+  box.replaceChildren(...children);
 }
 
 async function renderAudit(body) {
@@ -358,7 +484,6 @@ async function refreshAll() { await refreshAgents(); await refreshAlerts(); }
 function connectWS() {
   const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
   state.ws = ws;
-  ws.onopen = () => ws.send(state.token);
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.type === "metrics") {
@@ -390,4 +515,4 @@ setInterval(() => {
   if (changed) renderAgents();
 }, 5000);
 
-renderLogin();
+restoreSession();

@@ -2,7 +2,7 @@
 
 Hai kiểu xác thực:
   * Agent (máy): chữ ký số Ed25519 trên từng gói số liệu + timestamp + seq tăng dần.
-  * Admin/Viewer (người): mật khẩu bcrypt -> TOTP -> khuôn mặt (nếu có) -> token phiên.
+  * Admin/Viewer (người): mật khẩu bcrypt -> TOTP -> cookie phiên HttpOnly.
 """
 import asyncio
 import base64
@@ -12,10 +12,11 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -142,6 +143,21 @@ app = FastAPI(title="SecureMonitor", lifespan=lifespan, docs_url=None, redoc_url
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
+    if (
+        request.method in {"POST", "PUT", "PATCH", "DELETE"}
+        and not request.url.path.startswith("/api/agent/")
+    ):
+        origin = request.headers.get("origin")
+        if origin:
+            try:
+                origin_host = urlsplit(origin).netloc
+            except ValueError:
+                origin_host = ""
+            if not origin_host or origin_host != request.headers.get("host"):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Nguồn yêu cầu không hợp lệ"},
+                )
     resp = await call_next(request)
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
@@ -157,15 +173,15 @@ async def security_headers(request: Request, call_next):
 
 # ====================================================================== phân quyền
 
-def current_session(authorization: str = Header(default="")):
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(401, "Chưa đăng nhập")
-    token = authorization[7:]
-    t = security.get_token(token, "session")
-    if not t:
-        raise HTTPException(401, "Phiên hết hạn")
-    t["token"] = token
-    return t
+def current_session(request: Request):
+    token = request.cookies.get("sm_session")
+    if not token:
+        raise HTTPException(401, "Bạn chưa đăng nhập")
+    session = security.get_token(token, "session")
+    if not session:
+        raise HTTPException(401, "Phiên đăng nhập đã hết hạn")
+    session["token"] = token
+    return session
 
 
 def require_admin(s=Depends(current_session)):
@@ -224,12 +240,21 @@ def check_not_locked(user: dict):
         raise HTTPException(429, "Tài khoản tạm khóa do nhập sai nhiều lần")
 
 
-def issue_session(user: dict, request: Request):
+def issue_session(user: dict, request: Request, response: Response):
     db.x("UPDATE users SET failed_count=0 WHERE id=?", (user["id"],))
     token = security.create_token("session", user["username"], user["role"], config.SESSION_TTL)
+    response.set_cookie(
+        key="sm_session",
+        value=token,
+        max_age=config.SESSION_TTL,
+        httponly=True,
+        secure=True,
+        samesite="strict",
+        path="/",
+    )
     audit(user["username"], "LOGIN_OK", "", ip_of(request))
     return {
-        "token": token, "username": user["username"], "role": user["role"],
+        "username": user["username"], "role": user["role"],
         "face_available": face.AVAILABLE, "face_enrolled": bool(user["face_enc"]),
     }
 
@@ -251,25 +276,24 @@ async def login(body: LoginIn, request: Request):
 
 
 @app.post("/api/auth/totp")
-async def totp(body: TotpIn, request: Request):
-    t = security.get_token(body.challenge, "pw_ok")
-    if not t:
-        raise HTTPException(401, "Phiên đăng nhập đã hết hạn, hãy đăng nhập lại")
-    user = db.one("SELECT * FROM users WHERE username=?", (t["username"],))
+async def totp(body: TotpIn, request: Request, response: Response):
+    challenge = security.get_token(body.challenge, "pw_ok")
+    if not challenge:
+        raise HTTPException(401, "Phiên xác thực hết hạn. Vui lòng đăng nhập lại.")
+    user = db.one("SELECT * FROM users WHERE username=?", (challenge["username"],))
+    if not user:
+        raise HTTPException(401, "Tài khoản không tồn tại")
     check_not_locked(user)
     secret = security.decrypt(user["totp_secret_enc"]).decode()
     if not security.verify_totp(user["username"], secret, body.code):
         register_failure(user, request, "sai mã TOTP")
         raise HTTPException(401, "Mã TOTP không đúng")
     security.revoke(body.challenge)
-    if face.AVAILABLE and user["face_enc"]:
-        token = security.create_token("totp_ok", user["username"], user["role"], config.CHALLENGE_TTL)
-        return {"challenge": token, "next": "face"}
-    return {"next": "done", **issue_session(user, request)}
+    return {"next": "done", **issue_session(user, request, response)}
 
 
 @app.post("/api/auth/face")
-async def face_login(body: FaceIn, request: Request):
+async def face_login(body: FaceIn, request: Request, response: Response):
     t = security.get_token(body.challenge, "totp_ok")
     if not t:
         raise HTTPException(401, "Phiên đăng nhập đã hết hạn, hãy đăng nhập lại")
@@ -281,14 +305,41 @@ async def face_login(body: FaceIn, request: Request):
         register_failure(user, request, "khuôn mặt không khớp")
         raise HTTPException(401, "Khuôn mặt không khớp")
     security.revoke(body.challenge)
-    return {"next": "done", **issue_session(user, request)}
+    return {"next": "done", **issue_session(user, request, response)}
 
 
 @app.post("/api/auth/logout")
-async def logout(s=Depends(current_session), request: Request = None):
-    security.revoke(s["token"])
-    audit(s["username"], "LOGOUT", "", ip_of(request) if request else "")
+async def logout(request: Request, response: Response):
+    token = request.cookies.get("sm_session")
+    if token:
+        session = security.get_token(token, "session")
+        if session:
+            security.revoke(token)
+            audit(session["username"], "LOGOUT", "", ip_of(request))
+    response.delete_cookie(
+        key="sm_session",
+        httponly=True,
+        secure=True,
+        samesite="strict",
+        path="/",
+    )
     return {"ok": True}
+
+
+@app.get("/api/auth/me")
+async def get_current_user(s=Depends(current_session)):
+    user = db.one(
+        "SELECT username, role, face_enc FROM users WHERE username=?",
+        (s["username"],),
+    )
+    if not user:
+        raise HTTPException(401, "Tài khoản không tồn tại")
+    return {
+        "username": user["username"],
+        "role": user["role"],
+        "face_available": face.AVAILABLE,
+        "face_enrolled": bool(user["face_enc"]),
+    }
 
 
 @app.post("/api/auth/stepup")
@@ -472,16 +523,21 @@ async def list_audit(limit: int = 100, s=Depends(require_admin)):
 
 @app.websocket("/ws")
 async def ws_dashboard(ws: WebSocket):
-    await ws.accept()
-    try:
-        # Xác thực bằng tin nhắn đầu tiên (không đưa token lên URL)
-        token = await asyncio.wait_for(ws.receive_text(), timeout=5)
-        if not security.get_token(token, "session"):
-            await ws.close(code=1008)
-            return
-    except Exception:
+    token = ws.cookies.get("sm_session")
+    session = security.get_token(token or "", "session")
+    if not session:
         await ws.close(code=1008)
         return
+    origin = ws.headers.get("origin")
+    if origin:
+        try:
+            origin_host = urlsplit(origin).netloc
+        except ValueError:
+            origin_host = ""
+        if origin_host != ws.headers.get("host"):
+            await ws.close(code=1008)
+            return
+    await ws.accept()
     hub.clients.add(ws)
     try:
         while True:

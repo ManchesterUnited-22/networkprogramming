@@ -51,7 +51,93 @@ def public_key_b64(key: Ed25519PrivateKey) -> str:
     return b64(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
 
 
+
 class Collector:
+    def __init__(self):
+        self.last_net = psutil.net_io_counters()
+        self.last_t = time.time()
+
+        # Khởi tạo bộ đo CPU tổng thể
+        psutil.cpu_percent(interval=None)
+
+        # Số lõi CPU logic dùng để chuẩn hóa CPU tiến trình
+        self.cpu_count = psutil.cpu_count(logical=True) or 1
+
+        # Khởi tạo bộ đo CPU cho từng tiến trình
+        for p in psutil.process_iter():
+            try:
+                p.cpu_percent(None)
+            except (psutil.Error, OSError):
+                pass
+
+        self.root = Path.home().anchor or "/"
+
+    def collect(self) -> dict:
+        now = time.time()
+
+        # Thu thập lưu lượng mạng
+        net = psutil.net_io_counters()
+        dt = max(now - self.last_t, 0.001)
+
+        up = (net.bytes_sent - self.last_net.bytes_sent) / dt
+        down = (net.bytes_recv - self.last_net.bytes_recv) / dt
+
+        self.last_net = net
+        self.last_t = now
+
+        # Thu thập thông tin tiến trình
+        procs = []
+
+        for p in psutil.process_iter(
+            ["pid", "name", "memory_percent"]
+        ):
+            try:
+                name = p.info["name"] or "?"
+
+                # Không đưa System Idle Process vào Top tiến trình
+                if name.lower() == "system idle process":
+                    continue
+
+                # CPU tiến trình
+                raw_cpu = p.cpu_percent(interval=None) or 0.0
+
+                # Chuẩn hóa theo số lõi CPU logic
+                cpu = raw_cpu / self.cpu_count
+
+                # Giới hạn giá trị hiển thị
+                cpu = max(0.0, min(cpu, 100.0))
+
+                # RAM tiến trình
+                mem = p.info["memory_percent"] or 0.0
+
+                procs.append({
+                    "pid": p.info["pid"],
+                    "name": name,
+                    "cpu": round(cpu, 1),
+                    "mem": round(mem, 1)
+                })
+
+            except (psutil.NoSuchProcess,
+                    psutil.AccessDenied,
+                    psutil.ZombieProcess,
+                    OSError):
+                continue
+
+        # Sắp xếp theo CPU giảm dần, sau đó RAM
+        procs.sort(
+            key=lambda p: (p["cpu"], p["mem"]),
+            reverse=True
+        )
+
+        return {
+            "cpu": psutil.cpu_percent(interval=None),
+            "ram": psutil.virtual_memory().percent,
+            "disk": psutil.disk_usage(self.root).percent,
+            "net_sent_bps": max(up, 0.0),
+            "net_recv_bps": max(down, 0.0),
+            "processes": procs[:5],
+        }
+
     def __init__(self):
         self.last_net = psutil.net_io_counters()
         self.last_t = time.time()
