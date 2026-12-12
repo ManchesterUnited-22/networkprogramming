@@ -148,6 +148,15 @@ def revoke(token: str):
         _tokens.pop(token, None)
 
 
+def revoke_user_tokens(username: str, kind: str):
+    with _tlock:
+        for token in [
+            token for token, value in _tokens.items()
+            if value["username"] == username and value["kind"] == kind
+        ]:
+            del _tokens[token]
+
+
 def purge_tokens():
     now = time.time()
     with _tlock:

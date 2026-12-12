@@ -213,6 +213,7 @@ function renderMain() {
     el("h3", { style: "margin:0" }, "SecureMonitor"), el("span", { class: "grow" }),
     el("span", { class: "badge" }, state.user + " · " + state.role),
     state.role === "admin" && el("button", { class: "ghost", onclick: () => { state.view = state.view === "audit" ? "dash" : "audit"; renderBody(); } }, "Nhật ký"),
+    state.role === "admin" && el("button", { class: "ghost", onclick: () => { state.view = state.view === "chat-users" ? "dash" : "chat-users"; renderBody(); } }, "Tài khoản Client"),
     state.faceAvailable && !state.faceEnrolled && el("button", { class: "ghost", onclick: enrollFace }, "Đăng ký khuôn mặt"),
     el("button", { class: "ghost", onclick: logout }, "Đăng xuất"));
   root.replaceChildren(header, el("div", { id: "body" }));
@@ -224,6 +225,7 @@ function renderBody() {
   const body = document.getElementById("body");
   if (!body) return;
   if (state.view === "audit") { renderAudit(body); return; }
+  if (state.view === "chat-users") { renderChatUsers(body); return; }
   body.replaceChildren(el("div", { class: "layout" },
     el("div", { class: "side" }, el("div", { class: "card", id: "pendingBox" }), el("div", { class: "card", id: "agentBox" })),
     el("div", { class: "main" }, el("div", { class: "card", id: "detailBox" }), el("div", { class: "card", id: "alertBox" }))));
@@ -465,6 +467,86 @@ async function renderAudit(body) {
       el("tr", {}, ["Thời gian", "Người/đối tượng", "Hành động", "Chi tiết", "IP"].map((h) => el("th", {}, h))),
       rows.map((r) => el("tr", {}, el("td", {}, fmtDateTime(r.ts)), el("td", {}, r.actor), el("td", {}, r.action), el("td", {}, r.detail), el("td", {}, r.ip)))));
   } catch (ex) { document.getElementById("auditBox").textContent = ex.message; }
+}
+
+async function renderChatUsers(body) {
+  body.replaceChildren(
+    el("div", { class: "layout", style: "grid-template-columns:1fr" },
+      el("div", { class: "card", id: "chatUsersBox" }))
+  );
+
+  const box = document.getElementById("chatUsersBox");
+  const username = el("input", { placeholder: "Tên tài khoản Client" });
+  const password = el("input", {
+    type: "password",
+    placeholder: "Mật khẩu (ít nhất 10 ký tự)",
+    autocomplete: "new-password",
+  });
+  const error = el("div", { class: "error" });
+
+  const form = el("form", {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      error.textContent = "";
+      try {
+        await api("/api/admin/chat-accounts", {
+          method: "POST",
+          body: { username: username.value.trim(), password: password.value },
+        });
+        username.value = "";
+        password.value = "";
+        await loadAccounts();
+        alert("Đã tạo tài khoản Client.");
+      } catch (ex) {
+        error.textContent = ex.message;
+      }
+    },
+  },
+  el("label", {}, "Tên đăng nhập"), username,
+  el("label", {}, "Mật khẩu"), password,
+  error, el("button", {}, "Tạo tài khoản"));
+
+  const accountList = el("div", { id: "accountList" });
+  box.append(
+    el("h3", {}, "Quản lý tài khoản Client"),
+    el("p", { class: "muted" }, "Admin tạo và khóa tài khoản đăng nhập Client tại đây."),
+    form, el("hr"), accountList
+  );
+
+  async function loadAccounts() {
+    const accounts = await api("/api/admin/chat-accounts");
+    accountList.replaceChildren(
+      el("h3", {}, "Danh sách tài khoản (" + accounts.length + ")"),
+      ...accounts.map((account) =>
+        el("div", { class: "pending" },
+          el("div", { class: "grow" },
+            el("b", {}, account.username),
+            el("div", { class: "muted" }, account.active ? "Đang hoạt động" : "Đã khóa")
+          ),
+          account.active && el("button", {
+            class: "danger",
+            onclick: async () => {
+              if (!confirm("Khóa tài khoản " + account.username + "?")) return;
+              try {
+                await api("/api/admin/chat-accounts/" + encodeURIComponent(account.username), {
+                  method: "DELETE",
+                });
+                await loadAccounts();
+              } catch (ex) {
+                alert(ex.message);
+              }
+            },
+          }, "Khóa")
+        )
+      )
+    );
+  }
+
+  try {
+    await loadAccounts();
+  } catch (ex) {
+    accountList.textContent = ex.message;
+  }
 }
 
 // ------------------------------------------------------------------ dữ liệu + WebSocket

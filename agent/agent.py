@@ -52,21 +52,22 @@ def public_key_b64(key: Ed25519PrivateKey) -> str:
 
 
 
+
 class Collector:
     def __init__(self):
         self.last_net = psutil.net_io_counters()
         self.last_t = time.time()
 
-        # Khởi tạo bộ đo CPU tổng thể
+        # Khởi tạo bộ đo CPU
         psutil.cpu_percent(interval=None)
 
-        # Số lõi CPU logic dùng để chuẩn hóa CPU tiến trình
+        # Chuẩn hóa CPU tiến trình theo số lõi logic
         self.cpu_count = psutil.cpu_count(logical=True) or 1
 
         # Khởi tạo bộ đo CPU cho từng tiến trình
         for p in psutil.process_iter():
             try:
-                p.cpu_percent(None)
+                p.cpu_percent(interval=None)
             except (psutil.Error, OSError):
                 pass
 
@@ -75,7 +76,7 @@ class Collector:
     def collect(self) -> dict:
         now = time.time()
 
-        # Thu thập lưu lượng mạng
+        # Tốc độ mạng
         net = psutil.net_io_counters()
         dt = max(now - self.last_t, 0.001)
 
@@ -85,29 +86,23 @@ class Collector:
         self.last_net = net
         self.last_t = now
 
-        # Thu thập thông tin tiến trình
+        # Thu thập tiến trình
         procs = []
 
         for p in psutil.process_iter(
             ["pid", "name", "memory_percent"]
         ):
             try:
-                name = p.info["name"] or "?"
+                name = p.info["name"] or "Unknown"
 
-                # Không đưa System Idle Process vào Top tiến trình
+                # Loại bỏ tiến trình giả lập thời gian CPU nhàn rỗi
                 if name.lower() == "system idle process":
                     continue
 
-                # CPU tiến trình
                 raw_cpu = p.cpu_percent(interval=None) or 0.0
-
-                # Chuẩn hóa theo số lõi CPU logic
                 cpu = raw_cpu / self.cpu_count
-
-                # Giới hạn giá trị hiển thị
                 cpu = max(0.0, min(cpu, 100.0))
 
-                # RAM tiến trình
                 mem = p.info["memory_percent"] or 0.0
 
                 procs.append({
@@ -117,15 +112,17 @@ class Collector:
                     "mem": round(mem, 1)
                 })
 
-            except (psutil.NoSuchProcess,
-                    psutil.AccessDenied,
-                    psutil.ZombieProcess,
-                    OSError):
+            except (
+                psutil.NoSuchProcess,
+                psutil.AccessDenied,
+                psutil.ZombieProcess,
+                OSError
+            ):
                 continue
 
-        # Sắp xếp theo CPU giảm dần, sau đó RAM
+        # Sắp xếp theo CPU và RAM
         procs.sort(
-            key=lambda p: (p["cpu"], p["mem"]),
+            key=lambda item: (item["cpu"], item["mem"]),
             reverse=True
         )
 
@@ -137,40 +134,6 @@ class Collector:
             "net_recv_bps": max(down, 0.0),
             "processes": procs[:5],
         }
-
-    def __init__(self):
-        self.last_net = psutil.net_io_counters()
-        self.last_t = time.time()
-        psutil.cpu_percent(interval=None)
-        for p in psutil.process_iter():
-            try:
-                p.cpu_percent(None)
-            except psutil.Error:
-                pass
-        self.root = Path.home().anchor or "/"
-
-    def collect(self) -> dict:
-        now = time.time()
-        net = psutil.net_io_counters()
-        dt = max(now - self.last_t, 0.001)
-        up = (net.bytes_sent - self.last_net.bytes_sent) / dt
-        down = (net.bytes_recv - self.last_net.bytes_recv) / dt
-        self.last_net, self.last_t = net, now
-
-        procs = []
-        for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent"]):
-            i = p.info
-            procs.append({"pid": i["pid"], "name": i["name"] or "?",
-                          "cpu": i["cpu_percent"] or 0.0, "mem": i["memory_percent"] or 0.0})
-        procs.sort(key=lambda p: (p["cpu"], p["mem"]), reverse=True)
-        return {
-            "cpu": psutil.cpu_percent(interval=None),
-            "ram": psutil.virtual_memory().percent,
-            "disk": psutil.disk_usage(self.root).percent,
-            "net_sent_bps": max(up, 0.0), "net_recv_bps": max(down, 0.0),
-            "processes": procs[:5],
-        }
-
 
 def register(session, base, agent_id, key, name, enroll_key) -> str:
     r = session.post(f"{base}/api/agent/register", json={
