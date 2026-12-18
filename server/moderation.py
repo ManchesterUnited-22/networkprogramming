@@ -371,3 +371,124 @@ class Moderator:
                 continue
             v.findings.append(Finding("link", sev, "malicious_link",
                                       f"{r['url']} | " + "; ".join(r["reasons"]), r["score"]))
+
+
+# ================================================================
+# TICH HOP VOI main.py  (phan them vao CUOI file moderation.py)
+# main.py goi: moderation.setup(app, require_admin, audit)
+#              moderation.check(sender, recipient, message)
+# ================================================================
+import json
+
+from fastapi import Depends, HTTPException, Request
+
+from . import db, security
+
+moderator = Moderator()
+_audit = None
+
+_RULE_TEXT = {
+    "flood": "Gửi tin quá nhanh (spam)",
+    "duplicate": "Gửi lặp lại cùng một nội dung (spam)",
+    "too_many_links": "Quá nhiều link trong một tin",
+    "banned_word": "Chứa từ ngữ tục tĩu / xúc phạm",
+    "evasion": "Cố tình né bộ lọc từ cấm",
+    "malicious_link": "Chứa link hoặc file nguy hiểm",
+    "muted": "Tài khoản đang bị cấm gửi tin",
+    "strike_limit": "Vi phạm nhiều lần, bị cấm gửi tạm thời",
+}
+
+
+def reason_of(v: Verdict) -> str:
+    """Ly do bang tieng Viet co dau, de hien cho nguoi dung va admin."""
+    fs = [f for f in v.findings if f.severity == "high"] or v.findings
+    out = []
+    for f in fs:
+        text = _RULE_TEXT.get(f.rule, f.rule)
+        if text not in out:
+            out.append(text)
+    return "; ".join(out)
+
+
+def _ensure_table():
+    db.x(
+        """
+        CREATE TABLE IF NOT EXISTS chat_violations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at REAL NOT NULL,
+            username TEXT NOT NULL,
+            recipient TEXT NOT NULL,
+            body_enc BLOB NOT NULL,
+            action TEXT NOT NULL,
+            risk INTEGER NOT NULL DEFAULT 0,
+            reason TEXT NOT NULL,
+            findings TEXT NOT NULL DEFAULT '[]'
+        )
+        """
+    )
+
+
+def _record(sender, recipient, message, v: Verdict):
+    """Luu tin vi pham (ma hoa AES-GCM nhu tin thuong) de admin xem lai."""
+    _ensure_table()
+    blob = security.encrypt(message.encode(), aad=f"violation:{sender}:{recipient}".encode())
+    db.x(
+        "INSERT INTO chat_violations(created_at, username, recipient, body_enc, action, "
+        "risk, reason, findings) VALUES (?,?,?,?,?,?,?,?)",
+        (time.time(), sender, recipient, blob, v.action, v.risk, reason_of(v),
+         json.dumps([vars(f) for f in v.findings], ensure_ascii=False)),
+    )
+
+
+def check(sender: str, recipient: str, message: str) -> dict:
+    """Goi truoc khi luu tin. Chan -> raise HTTPException; warn/allow -> tra ve verdict."""
+    v = moderator.check(sender, message)
+    if v.action == "allow":
+        return v.to_dict()
+
+    muted = any(f.rule == "muted" for f in v.findings)
+    if not muted:                       # dang bi mute thi khong ghi them cho do roi
+        _record(sender, recipient, message, v)
+
+    if v.action == "block":
+        reason = reason_of(v)
+        if _audit:
+            _audit(sender, "MESSAGE_BLOCKED", f"-> {recipient}: {reason}")
+        text = "Tin nhắn bị chặn: " + reason
+        if v.muted_until:
+            text += f". Bạn bị cấm gửi tin thêm {max(1, int(v.muted_until - time.time()))} giây"
+        raise HTTPException(429 if muted else 400, text)
+    return v.to_dict()
+
+
+def setup(app, require_admin, audit):
+    """Gan audit va dang ky API cho tab 'Vi pham' cua admin."""
+    global _audit
+    _audit = audit
+
+    @app.get("/api/admin/violations")
+    async def violations(s=Depends(require_admin)):
+        _ensure_table()
+        items, warned = [], []
+        for r in db.q("SELECT * FROM chat_violations ORDER BY id DESC LIMIT 100"):
+            try:
+                msg = security.decrypt(
+                    bytes(r["body_enc"]),
+                    aad=f"violation:{r['username']}:{r['recipient']}".encode(),
+                ).decode()
+            except Exception:
+                msg = "[Không giải mã được]"
+            row = {"id": r["id"], "created_at": r["created_at"], "username": r["username"],
+                   "recipient": r["recipient"], "message": msg, "reason": r["reason"],
+                   "risk": r["risk"], "action": r["action"]}
+            (items if r["action"] == "block" else warned).append(row)
+        now = time.time()
+        muted = sorted(u for u in list(moderator._muted) if moderator.muted_until(u, now))
+        return {"ai": False, "muted": muted, "items": items, "warned": warned}
+
+    @app.post("/api/admin/violations/{username}/pardon")
+    async def pardon(username: str, request: Request, s=Depends(require_admin)):
+        moderator.unmute(username)
+        audit(s["username"], "MUTE_REMOVED", username,
+              request.client.host if request.client else "")
+        return {"ok": True}
