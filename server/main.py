@@ -1,4 +1,3 @@
-
 """SecureMonitor Server
 - Admin dashboard: truy cập local, không yêu cầu đăng nhập.
 - Agent: xác thực bằng Ed25519 signature + timestamp + sequence.
@@ -32,7 +31,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import config, db, face, security
+from . import config, db, face, moderation, security
 
 
 # ============================================================
@@ -44,7 +43,7 @@ AGENT_ID_RE = re.compile(
 )
 
 CLIENT_USERNAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{3,32}$")
-CLIENT_COOKIE = "sm_client"
+CLIENT_TOKEN_HEADER = "X-Client-Token"
 
 
 def ip_of(request: Request) -> str:
@@ -60,7 +59,7 @@ def is_loopback(host: str) -> bool:
 
 
 def is_local_admin_request(request: Request) -> bool:
-    return bool(request.client and is_loopback(request.client.host))
+    return False  # luôn bắt đăng nhập, kể cả khi mở trên máy chủ
 
 
 def audit(actor: str, action: str, detail: str = "", ip: str = ""):
@@ -169,7 +168,7 @@ class ClientHub:
         self.connections = {}
 
     async def connect(self, username: str, ws: WebSocket):
-        await ws.accept()
+        await ws.accept(subprotocol="sm-chat")
 
         self.connections.setdefault(username, set()).add(ws)
 
@@ -197,6 +196,8 @@ class ClientHub:
                 self.disconnect(username, ws)
 
     async def broadcast_presence(self, username: str, online: bool):
+        await hub.broadcast({"type": "chat_activity"})
+
         message = {
             "type": "presence",
             "username": username,
@@ -583,6 +584,7 @@ def issue_session(user: dict, request: Request, response: Response):
 
 @app.post("/api/auth/login")
 async def login(body: LoginIn, request: Request):
+    throttle(f"admin-ip:{ip_of(request)}", 30)
     user = db.one(
         "SELECT * FROM users WHERE username=?",
         (body.username,),
@@ -1340,9 +1342,7 @@ async def ws_dashboard(ws: WebSocket):
     session = security.get_token(token or "", "session")
 
     # Admin local được phép kết nối không cần cookie.
-    local_admin = bool(
-        ws.client and is_loopback(ws.client.host)
-    )
+    local_admin = False
 
     if not session and not local_admin:
         await ws.close(code=1008)
@@ -1390,7 +1390,7 @@ class ClientLoginIn(BaseModel):
 
 class ClientSendIn(BaseModel):
     recipient: str = Field(min_length=3, max_length=32)
-    message: str = Field(min_length=1, max_length=5000)
+    message: str = Field(min_length=1, max_length=20000)
 
 
 # ============================================================
@@ -1398,7 +1398,7 @@ class ClientSendIn(BaseModel):
 # ============================================================
 
 def get_client(request: Request):
-    token = request.cookies.get(CLIENT_COOKIE)
+    token = request.headers.get(CLIENT_TOKEN_HEADER)
 
     if not token:
         raise HTTPException(401, "Bạn chưa đăng nhập Client")
@@ -1416,6 +1416,9 @@ def get_client(request: Request):
     if not user:
         raise HTTPException(401, "Tài khoản không tồn tại")
 
+    if user["locked_until"] >= BLOCKED:
+        raise HTTPException(403, "Tài khoản đã bị Admin khóa")
+
     return {
         "username": user["username"],
         "id": user["id"],
@@ -1423,165 +1426,90 @@ def get_client(request: Request):
     }
 
 
+moderation.setup(app, require_admin, audit)
+
+
 @app.post("/api/client/register")
 async def client_register(
     body: ClientRegisterIn,
     request: Request,
 ):
+    throttle(f"reg:{ip_of(request)}", 10, 600)
     username = body.username.strip()
 
     if not CLIENT_USERNAME_RE.fullmatch(username):
-        raise HTTPException(
-            400,
-            "Tên tài khoản chỉ được gồm chữ, số, dấu chấm, gạch dưới hoặc gạch ngang; dài 3-32 ký tự",
-        )
+        raise HTTPException(400, "Tên tài khoản gồm chữ, số, . _ - và dài 3-32 ký tự")
 
-    exists = db.one(
-        "SELECT id FROM chat_users WHERE username=?",
-        (username,),
-    )
+    if len(body.password.encode()) > 72:
+        raise HTTPException(400, "Mật khẩu tối đa 72 byte")
 
-    if exists:
+    if db.one("SELECT id FROM chat_users WHERE username=?", (username,)):
         raise HTTPException(409, "Tên tài khoản đã tồn tại")
 
-    password_hash = await run_in_threadpool(
-        security.hash_password,
-        body.password,
-    )
+    password_hash = await run_in_threadpool(security.hash_password, body.password)
 
     try:
         db.x(
-            """
-            INSERT INTO chat_users(
-                username, pw_hash, created_at
-            )
-            VALUES (?, ?, ?)
-            """,
-            (
-                username,
-                password_hash,
-                time.time(),
-            ),
+            "INSERT INTO chat_users(username, pw_hash, created_at, locked_until) VALUES (?,?,?,?)",
+            (username, password_hash, time.time(), 0),
         )
     except Exception:
         raise HTTPException(409, "Không thể tạo tài khoản")
 
-    audit(
-        username,
-        "CLIENT_REGISTER",
-        "Tạo tài khoản Client",
-        ip_of(request),
-    )
+    audit(username, "CLIENT_REGISTER", "Tạo tài khoản", ip_of(request))
+    await hub.broadcast({"type": "chat_activity"})
 
-    return {
-        "ok": True,
-        "message": "Đăng ký thành công. Hãy đăng nhập.",
-    }
+    return {"ok": True, "message": "Đăng ký thành công. Hãy đăng nhập."}
 
 
 @app.post("/api/client/login")
 async def client_login(
     body: ClientLoginIn,
     request: Request,
-    response: Response,
 ):
     username = body.username.strip()
+    ip = ip_of(request)
+    user_key = f"user:{username.lower()}"
 
-    user = db.one(
-        "SELECT * FROM chat_users WHERE username=?",
-        (username,),
-    )
+    try:
+        throttle(f"ip:{ip}", 30)
+        throttle(user_key, config.MAX_FAILED, config.LOCK_SECONDS)
+    except HTTPException:
+        audit(username[:64], "CLIENT_LOGIN_BLOCKED", "Thử quá nhiều lần", ip)
+        raise
 
-    if not user:
-        raise HTTPException(
-            401,
-            "Sai tên đăng nhập hoặc mật khẩu",
-        )
+    user = db.one("SELECT * FROM chat_users WHERE username=?", (username,))
 
-    if user["locked_until"] > time.time():
-        raise HTTPException(
-            429,
-            "Tài khoản tạm khóa do đăng nhập sai nhiều lần",
-        )
-
+    # Luôn chạy bcrypt, kể cả khi không có tài khoản, để không lộ qua thời gian phản hồi.
     password_ok = await run_in_threadpool(
         security.verify_password,
         body.password,
-        user["pw_hash"],
+        user["pw_hash"] if user else None,
     )
 
     if not password_ok:
-        failed = user["failed_count"] + 1
-        locked_until = 0.0
+        audit(username[:64], "CLIENT_LOGIN_FAIL", "Sai tên hoặc mật khẩu", ip)
+        raise HTTPException(401, "Sai tên đăng nhập hoặc mật khẩu")
 
-        if failed >= config.MAX_FAILED:
-            failed = 0
-            locked_until = time.time() + config.LOCK_SECONDS
+    _hits.pop(user_key, None)
 
-        db.x(
-            """
-            UPDATE chat_users
-            SET failed_count=?, locked_until=?
-            WHERE id=?
-            """,
-            (
-                failed,
-                locked_until,
-                user["id"],
-            ),
-        )
+    # Chỉ báo trạng thái tài khoản sau khi mật khẩu đã đúng.
+    if user["locked_until"] >= PENDING:
+        raise HTTPException(403, "Tài khoản đang chờ Admin duyệt")
 
-        audit(
-            username,
-            "CLIENT_LOGIN_FAIL",
-            "Sai mật khẩu",
-            ip_of(request),
-        )
+    if user["locked_until"] >= BLOCKED:
+        raise HTTPException(403, "Tài khoản đã bị Admin khóa")
 
-        raise HTTPException(
-            401,
-            "Sai tên đăng nhập hoặc mật khẩu",
-        )
+    db.x("UPDATE chat_users SET last_seen=? WHERE id=?", (time.time(), user["id"]))
 
-    db.x(
-        """
-        UPDATE chat_users
-        SET failed_count=0, locked_until=0, last_seen=?
-        WHERE id=?
-        """,
-        (
-            time.time(),
-            user["id"],
-        ),
-    )
+    token = security.create_token("client_session", username, "client", config.SESSION_TTL)
 
-    token = security.create_token(
-        "client_session",
-        username,
-        "client",
-        config.SESSION_TTL,
-    )
-
-    response.set_cookie(
-        key=CLIENT_COOKIE,
-        value=token,
-        max_age=config.SESSION_TTL,
-        httponly=True,
-        secure=True,
-        samesite="strict",
-        path="/",
-    )
-
-    audit(
-        username,
-        "CLIENT_LOGIN_OK",
-        "",
-        ip_of(request),
-    )
+    audit(username, "CLIENT_LOGIN_OK", "", ip)
 
     return {
         "ok": True,
         "username": username,
+        "token": token,
     }
 
 
@@ -1598,9 +1526,8 @@ async def client_me(
 @app.post("/api/client/logout")
 async def client_logout(
     request: Request,
-    response: Response,
 ):
-    token = request.cookies.get(CLIENT_COOKIE)
+    token = request.headers.get(CLIENT_TOKEN_HEADER)
 
     if token:
         session = security.get_token(
@@ -1617,14 +1544,6 @@ async def client_logout(
                 "",
                 ip_of(request),
             )
-
-    response.delete_cookie(
-        key=CLIENT_COOKIE,
-        httponly=True,
-        secure=True,
-        samesite="strict",
-        path="/",
-    )
 
     return {"ok": True}
 
@@ -1789,6 +1708,12 @@ async def client_send(
     if not target:
         raise HTTPException(404, "Người nhận không tồn tại")
 
+    try:
+        await run_in_threadpool(moderation.check, sender, recipient, message)
+    except HTTPException:
+        await hub.broadcast({"type": "chat_activity"})
+        raise
+
     # Tạo bản ghi trước để lấy ID, sau đó mã hóa với AAD.
     cur = db.x(
         """
@@ -1843,6 +1768,8 @@ async def client_send(
         result,
     )
 
+    await hub.broadcast({"type": "chat_activity"})
+
     return {
         "ok": True,
         "message": result,
@@ -1855,10 +1782,12 @@ async def client_send(
 
 @app.websocket("/ws/client")
 async def ws_client(ws: WebSocket):
-    token = ws.cookies.get(CLIENT_COOKIE)
+    # Trình duyệt gửi: Sec-WebSocket-Protocol: sm-chat, <token>
+    protocols = ws.scope.get("subprotocols", [])
+    token = protocols[1] if len(protocols) == 2 else ""
 
     session = security.get_token(
-        token or "",
+        token,
         "client_session",
     )
 
@@ -1922,6 +1851,149 @@ async def ws_client(ws: WebSocket):
                 username,
                 False,
             )
+
+
+# ============================================================
+# ADMIN - GIÁM SÁT CHAT
+# ============================================================
+
+BLOCKED = 10**12  # locked_until >= BLOCKED nghĩa là bị admin khóa
+PENDING = 2 * BLOCKED  # tài khoản mới, chờ admin duyệt
+
+_hits = {}
+
+
+def throttle(key: str, limit: int, window: int = 300):
+    """Cho tối đa `limit` lần thử trong `window` giây, áp dụng cả với tên không tồn tại."""
+    now = time.time()
+    recent = [t for t in _hits.get(key, []) if now - t < window]
+
+    if len(recent) >= limit:
+        raise HTTPException(429, "Thử quá nhiều lần, hãy đợi 5 phút")
+
+    _hits[key] = recent + [now]
+
+
+@app.get("/api/admin/chat-monitor")
+async def chat_monitor(s=Depends(require_admin)):
+    since = time.time() - 86400
+    messages = []
+
+    for row in db.q("SELECT * FROM chat_messages ORDER BY id DESC LIMIT 100"):
+        blob = bytes(row["body_enc"])
+        aad = f"{row['id']}:{row['sender']}:{row['recipient']}"
+
+        try:
+            security.decrypt(blob, aad=aad.encode())  # chỉ kiểm tra, không trả nội dung
+            ok = True
+        except Exception:
+            ok = False
+
+        cipher = blob[12:-16]
+        messages.append({
+            "id": row["id"],
+            "sender": row["sender"],
+            "recipient": row["recipient"],
+            "created_at": row["created_at"],
+            "size": len(blob),
+            "nonce": blob[:12].hex(),
+            "cipher": cipher[:64].hex(),
+            "truncated": len(cipher) > 64,
+            "tag": blob[-16:].hex(),
+            "aad": aad,
+            "ok": ok,
+        })
+
+    clients = [
+        {
+            "username": u["username"],
+            "online": client_hub.is_online(u["username"]),
+            "locked": u["locked_until"] >= BLOCKED,
+            "pending": u["locked_until"] >= PENDING,
+            "sent": u["sent"],
+        }
+        for u in db.q(
+            "SELECT username, locked_until, "
+            "(SELECT COUNT(*) FROM chat_messages m WHERE m.sender=u.username) AS sent "
+            "FROM chat_users u ORDER BY username COLLATE NOCASE"
+        )
+    ]
+
+    return {
+        "messages": messages,
+        "clients": clients,
+        "total": db.one("SELECT COUNT(*) AS n FROM chat_messages")["n"],
+        "last_24h": db.one("SELECT COUNT(*) AS n FROM chat_messages WHERE created_at>?", (since,))["n"],
+        "failed_24h": db.one(
+            "SELECT COUNT(*) AS n FROM audit WHERE action='CLIENT_LOGIN_FAIL' AND ts>?", (since,)
+        )["n"],
+        "events": db.q(
+            "SELECT ts, actor, action, ip FROM audit WHERE action LIKE 'CLIENT_%' ORDER BY id DESC LIMIT 30"
+        ),
+    }
+@app.get("/api/admin/chat-monitor/{message_id}/tamper")
+async def chat_tamper(message_id: int, mode: str, s=Depends(require_admin)):
+    """Demo: sửa trên BẢN SAO trong bộ nhớ rồi thử giải mã. Database không đổi."""
+    row = db.one("SELECT * FROM chat_messages WHERE id=?", (message_id,))
+
+    if not row:
+        raise HTTPException(404, "Không tìm thấy tin")
+
+    blob = bytearray(row["body_enc"])
+    recipient = row["recipient"]
+
+    if mode == "cipher":
+        blob[12] ^= 1  # lật 1 bit của bản mã (sau 12 byte nonce)
+    elif mode == "recipient":
+        recipient = "ke-gian"
+
+    try:
+        security.decrypt(bytes(blob), aad=f"{row['id']}:{row['sender']}:{recipient}".encode())
+        return {"ok": True}
+    except Exception:
+        return {"ok": False}
+
+@app.get("/api/admin/chat-accounts")
+async def chat_accounts(s=Depends(require_admin)):
+    rows = db.q("SELECT username, locked_until FROM chat_users ORDER BY username COLLATE NOCASE")
+    return [{"username": r["username"], "active": r["locked_until"] < BLOCKED} for r in rows]
+
+
+@app.post("/api/admin/chat-accounts")
+async def chat_account_create(body: ClientRegisterIn, request: Request, s=Depends(require_admin)):
+    result = await client_register(body, request)
+    # Tài khoản do Admin tạo thì không cần duyệt.
+    db.x("UPDATE chat_users SET locked_until=0 WHERE username=?", (body.username.strip(),))
+    await hub.broadcast({"type": "chat_activity"})
+    return result
+
+
+async def set_chat_lock(username: str, locked: bool, actor: str, ip: str):
+    if not db.one("SELECT id FROM chat_users WHERE username=?", (username,)):
+        raise HTTPException(404, "Không tìm thấy tài khoản")
+
+    db.x(
+        "UPDATE chat_users SET locked_until=?, failed_count=0 WHERE username=?",
+        (BLOCKED if locked else 0, username),
+    )
+
+    if locked:
+        for ws in list(client_hub.connections.get(username, set())):
+            await ws.close(code=1008)
+
+    audit(actor, "CLIENT_LOCKED" if locked else "CLIENT_UNLOCKED", username, ip)
+    await hub.broadcast({"type": "chat_activity"})
+    return {"ok": True}
+
+
+@app.delete("/api/admin/chat-accounts/{username}")
+async def chat_account_lock(username: str, request: Request, s=Depends(require_admin)):
+    return await set_chat_lock(username, True, s["username"], ip_of(request))
+
+
+@app.post("/api/admin/chat-accounts/{username}/unlock")
+async def chat_account_unlock(username: str, request: Request, s=Depends(require_admin)):
+    return await set_chat_lock(username, False, s["username"], ip_of(request))
 
 
 # ============================================================

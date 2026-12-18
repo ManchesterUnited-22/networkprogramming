@@ -59,3 +59,23 @@ th { color: var(--muted); font-weight: 500; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; margin-bottom: 12px; }
 .stat { background: var(--panel2); border-radius: 8px; padding: 8px 10px; }
 .stat b { display: block; font-size: 20px; }
+.chatmon { display: flex; flex-direction: column; gap: 14px; padding: 14px; }
+.chatmon .stats { margin: 0; }
+.chatmon .scroll { max-height: 320px; overflow: auto; }
+.flow { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: center; }
+.flow span { background: var(--panel2); border-radius: 8px; padding: 8px 12px; }
+.flow b { color: var(--accent); }
+tr.pick { cursor: pointer; }
+tr.pick.sel { background: var(--panel2); }
+.kv { margin-bottom: 8px; }
+.kv code { display: block; overflow-wrap: anywhere; }
+.steps3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.step { background: var(--panel2); border-radius: 8px; padding: 12px; }
+.step h4 { margin: 0 0 10px; color: var(--accent); }
+.part { margin-bottom: 10px; }
+.part b, .part code, .part small { display: block; overflow-wrap: anywhere; }
+.part small { color: var(--muted); }
+.verdict { padding: 14px; border-radius: 8px; font-weight: 600; margin-bottom: 10px; }
+.verdict.good { background: #1b3a2a; color: var(--ok); }
+.verdict.bad { background: #4a1e1e; color: var(--bad); }
+.step button { margin: 0 6px 6px 0; }

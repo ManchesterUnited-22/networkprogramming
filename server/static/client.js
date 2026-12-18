@@ -1,4 +1,3 @@
-
 "use strict";
 
 const root = document.getElementById("clientApp");
@@ -9,16 +8,18 @@ const state = {
     contacts: [],
     ws: null,
     reconnectTimer: null,
-    loadingMessages: false
+    messageRequest: 0,
+    unread: {}
 };
-
+const TOKEN_KEY = "sm_client_token";
 // ============================================================
 // API
 // ============================================================
 
 async function api(path, method = "GET", body = undefined) {
     const headers = {};
-
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (token) headers["X-Client-Token"] = token;
     if (body !== undefined) {
         headers["Content-Type"] = "application/json";
     }
@@ -32,7 +33,11 @@ async function api(path, method = "GET", body = undefined) {
     });
 
     const data = await response.json().catch(() => ({}));
-
+    // Hết phiên hoặc bị khóa: quay về trang đăng nhập.
+    if ((response.status === 401 || response.status === 403)
+            && state.username && !/(login|register|logout)$/.test(path)) {
+        sessionExpired(data.detail);
+    }
     if (!response.ok) {
         throw new Error(data.detail || "Có lỗi xảy ra");
     }
@@ -48,10 +53,34 @@ function node(tag, className, text) {
 
     return element;
 }
+function resetSession() {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
 
-// ============================================================
-// AUTHENTICATION
-// ============================================================
+    if (state.ws) {
+        state.ws.onclose = null;
+        state.ws.close();
+        state.ws = null;
+    }
+
+    sessionStorage.removeItem(TOKEN_KEY);
+    state.username = null;
+    state.peer = null;
+    state.contacts = [];
+    state.unread = {};
+    updateTitle();
+}
+
+function sessionExpired(reason) {
+    resetSession();
+    renderAuth();
+    root.querySelector(".error").textContent = reason || "Phiên đã hết, hãy đăng nhập lại";
+}
+
+function updateTitle() {
+    const total = Object.values(state.unread).reduce((sum, n) => sum + n, 0);
+    document.title = (total ? "(" + total + ") " : "") + "SecureMonitor Chat";
+}
 
 function renderAuth(mode = "login") {
     const card = node("div", "auth-card");
@@ -146,7 +175,7 @@ function renderAuth(mode = "login") {
                 username: name,
                 password: password.value
             });
-
+            sessionStorage.setItem(TOKEN_KEY, result.token);
             state.username = result.username;
             state.peer = null;
 
@@ -205,8 +234,8 @@ async function renderChat() {
     const logout = node("button", "logout", "Đăng xuất");
 
     sideHead.append(
-    node("h2", "", "SecureMonitor")
-);
+        node("h2", "", "SecureMonitor")
+    );
 
     sidebar.append(sideHead, contacts, logout);
 
@@ -227,6 +256,7 @@ async function renderChat() {
     const input = node("input");
     input.placeholder = "Nhập tin nhắn...";
     input.autocomplete = "off";
+    input.maxLength = 2000;
 
     const send = node("button", "primary", "Gửi");
     send.type = "submit";
@@ -244,7 +274,7 @@ async function renderChat() {
         send.disabled = true;
 
         try {
-            // Backend main.py nhận trường message, không phải content.
+            // Backend main.py nhận trường message; server tự mã hóa AES-256-GCM.
             await api("/api/client/send", "POST", {
                 recipient: state.peer,
                 message: content
@@ -317,9 +347,14 @@ async function loadContacts() {
 
         details.append(name, status);
         button.append(avatar, details);
+        if (state.unread[contact.username]) {
+            button.append(node("span", "badge", state.unread[contact.username]));
+        }
 
         button.onclick = async () => {
             state.peer = contact.username;
+            delete state.unread[contact.username];
+            updateTitle();
 
             await loadContacts();
             await openConversation(contact.username);
@@ -379,20 +414,18 @@ async function openConversation(peer) {
 // ============================================================
 
 async function loadMessages(peer) {
-    if (!peer || state.loadingMessages) return;
+    if (!peer) return;
 
-    state.loadingMessages = true;
+    const requestId = ++state.messageRequest;
 
     try {
         const rows = await api(
             "/api/client/messages/" + encodeURIComponent(peer)
         );
 
-        // Không ghi đè hội thoại nếu người dùng đã chuyển sang người khác.
-        if (state.peer !== peer) return;
+        if (state.peer !== peer || requestId !== state.messageRequest) return;
 
         const box = document.querySelector(".messages");
-
         if (!box) return;
 
         box.replaceChildren();
@@ -406,22 +439,12 @@ async function loadMessages(peer) {
 
         for (const message of rows) {
             const mine = message.sender === state.username;
+            const bubble = node("div", "bubble" + (mine ? " mine" : ""));
 
-            const bubble = node(
-                "div",
-                "bubble" + (mine ? " mine" : "")
-            );
-
-            // Backend trả trường message, không phải content.
             bubble.append(
                 node("div", "", message.message),
-                node(
-                    "small",
-                    "",
-                    new Date(
-                        message.created_at * 1000
-                    ).toLocaleString("vi-VN")
-                )
+                node("small", "",
+                    new Date(message.created_at * 1000).toLocaleString("vi-VN"))
             );
 
             box.append(bubble);
@@ -431,8 +454,6 @@ async function loadMessages(peer) {
 
     } catch (e) {
         console.error("Không tải được tin nhắn:", e);
-    } finally {
-        state.loadingMessages = false;
     }
 }
 
@@ -459,13 +480,16 @@ function connectSocket() {
         : "ws:";
 
     const ws = new WebSocket(
-        protocol + "//" + location.host + "/ws/client"
+        protocol + "//" + location.host + "/ws/client",
+        ["sm-chat", sessionStorage.getItem(TOKEN_KEY)]
     );
 
     state.ws = ws;
 
     ws.onopen = () => {
         console.log("Client WebSocket connected:", state.username);
+        // Tải lại để không sót tin đến trong lúc mất kết nối.
+        loadContacts().then(() => loadMessages(state.peer)).catch(console.error);
     };
 
     ws.onmessage = async event => {
@@ -485,6 +509,10 @@ function connectSocket() {
                     ? data.recipient
                     : data.sender;
 
+                if (peer !== state.peer && data.sender !== state.username) {
+                    state.unread[peer] = (state.unread[peer] || 0) + 1;
+                    updateTitle();
+                }
                 // Cập nhật danh sách liên hệ.
                 await loadContacts();
 
@@ -507,6 +535,8 @@ function connectSocket() {
         if (state.ws !== ws) return;
 
         state.ws = null;
+        // Nếu phiên không còn hợp lệ, api() sẽ đưa về trang đăng nhập.
+        api("/api/client/me").catch(() => {});
 
         if (state.username) {
             state.reconnectTimer = setTimeout(() => {
@@ -523,27 +553,13 @@ function connectSocket() {
 // ============================================================
 
 async function logoutClient() {
-    if (state.reconnectTimer) {
-        clearTimeout(state.reconnectTimer);
-        state.reconnectTimer = null;
-    }
-
-    if (state.ws) {
-        state.ws.onclose = null;
-        state.ws.close();
-        state.ws = null;
-    }
-
     try {
         await api("/api/client/logout", "POST");
     } catch (e) {
         console.error("Logout error:", e);
     }
 
-    state.username = null;
-    state.peer = null;
-    state.contacts = [];
-
+    resetSession();
     renderAuth();
 }
 
